@@ -1,14 +1,19 @@
 # Community plugin catalog for the BPLC plugin marketplace.
 #
 # Runs aggregate_community.py (repository root). Consumed by the HPLC_Wireshark
-# plugin market (src/plugin/market/market_discovery.*).
+# plugin market (src/plugin/market/market_discovery.*). Modelled on magpie's
+# `tagged` workflow (magpie-community/plugins, .github/workflows/tagged.yml).
 #
-# Every 30 minutes: GitHub topic search + read every tagged repository's
-# market.json (JSON only, no code from those repositories is executed), then
-# publish community.json as the single commit of the `dist` branch:
+# Every 30 minutes: GitHub topic search + read tagged repositories' market.json
+# (JSON only, no code from those repositories is executed), then publish
+# community.json as the single commit of the `dist` branch:
 #   https://raw.githubusercontent.com/aron566/BPLC_Plugin_Market/dist/community.json
-# The client rejects a catalog older than 48 h, so an unchanged catalog is still
-# republished once a day; otherwise nothing is pushed when nothing changed.
+# Like magpie's tagged.json it is rewritten with a fresh `generated` on every
+# run; a repository that cannot be read this time keeps the previous catalog's
+# entry, and a search whose first page fails publishes nothing.
+#
+# No third-party actions: the repository and the current dist branch are read
+# with plain git, as magpie's channels.yml does.
 name: community-aggregate
 
 on:
@@ -28,28 +33,38 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          persist-credentials: false
-
-      - name: Read current dist/community.json
+      - name: Check out main and read the current dist/community.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          rm -f "$RUNNER_TEMP/previous.json"
-          if curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/dist/community.json" \
-               -o "$RUNNER_TEMP/previous.json"; then
-            echo "previous catalog found"
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/src"
+          rm -rf "$SRC" "$RUNNER_TEMP/previous.json"
+          timeout 120 git clone -q --depth 1 --branch main \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$SRC"
+          # previous catalog, from the dist branch itself (not the raw CDN),
+          # read only when it is within the client's 8 MiB limit
+          if timeout 60 git -C "$SRC" fetch -q --depth 1 origin dist; then
+            size=$(git -C "$SRC" cat-file -s FETCH_HEAD:community.json 2>/dev/null || echo 0)
+            if [ "$size" -gt 0 ] && [ "$size" -le 8388608 ]; then
+              git -C "$SRC" show FETCH_HEAD:community.json > "$RUNNER_TEMP/previous.json"
+              echo "previous catalog: $size bytes"
+            else
+              echo "no usable previous catalog ($size bytes)"
+            fi
           else
-            rm -f "$RUNNER_TEMP/previous.json"
-            echo "no previous catalog"
+            echo "no dist branch yet"
           fi
+
+      - name: Self-test
+        run: python3 "$RUNNER_TEMP/src/test_aggregate_community.py"
 
       - name: Aggregate
         id: agg
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 aggregate_community.py \
+          python3 "$RUNNER_TEMP/src/aggregate_community.py" \
             --topic bplc-plugin \
             --official-owner "${GITHUB_REPOSITORY_OWNER}" \
             --out "$RUNNER_TEMP/community.json" \
@@ -60,6 +75,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           d="$RUNNER_TEMP/dist"
           rm -rf "$d" && mkdir -p "$d" && cd "$d"
           git init -q -b dist
@@ -76,4 +92,4 @@ jobs:
           git -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "community.json $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          git push -q -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" dist
+          timeout 120 git push -q -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" dist
