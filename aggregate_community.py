@@ -19,7 +19,8 @@ What it does (same rules as the C++ client, src/plugin/market/market_discovery.c
      MAX_REPOS of them have listable plugins (the client lists no more) or
      MAX_ATTEMPTS were tried or the time budget is spent. Each read is
      https://raw.githubusercontent.com/<owner>/<repo>/<default_branch>/market.json
-     (<= 1 MiB, FETCH_TRIES tries of FETCH_TIMEOUT s). A 404, a file over 1 MiB,
+     (<= 1 MiB, FETCH_TRIES tries of FETCH_TIMEOUT s). DEADLINE_SECS is a hard
+     cap: each try's timeout and each rate-limit wait is cut to the time left. A 404, a file over 1 MiB,
      invalid JSON or no listable plugin drops the repository; a read that does
      not answer (transport error, 5xx, rate limit, time budget) keeps the
      previous catalog's entry for it, if it had one.
@@ -62,7 +63,8 @@ MAX_ATTEMPTS = 200               # repositories read at most per run
 FETCH_AT_ONCE = 8                # magpie tagged.mjs: 8 workers
 FETCH_TRIES = 3                  # magpie tagged.mjs get(): 3 tries
 FETCH_TIMEOUT = 30               # seconds per try, as magpie
-DEADLINE_SECS = 600              # stop starting reads after this (job timeout is 15 min)
+DEADLINE_SECS = 600              # hard cap on reading repositories (job timeout is 15 min)
+MIN_TRY_SECS = 1                 # no try or wait starts with less time than this left
 MAX_FEED_BYTES = 1024 * 1024     # market_discovery::kMaxRepoFeedBytes
 MAX_CATALOG_BYTES = 8 * 1024 * 1024   # market_discovery::kMaxCatalogBytes (hard limit)
 CATALOG_BUDGET_BYTES = 4 * 1024 * 1024  # what this script publishes at most
@@ -272,14 +274,29 @@ def http_get(url, token=None, max_bytes=MAX_FEED_BYTES, api=False, timeout=FETCH
         req.add_header("X-GitHub-Api-Version", "2022-11-28")
         if token:
             req.add_header("Authorization", "Bearer " + token)
+    # timeout bounds the whole read, not only each socket operation: a body
+    # trickling in is cut off once timeout seconds have passed
+    end = time.monotonic() + timeout
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            body = r.read(max_bytes + 1)
-            return r.status, dict(r.headers), body
+            return r.status, dict(r.headers), _read_until(r, max_bytes + 1, end)
     except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers or {}), e.read(max_bytes + 1)
+        return e.code, dict(e.headers or {}), _read_until(e, max_bytes + 1, end)
     except (urllib.error.URLError, OSError) as e:
         raise FetchError(str(e))
+
+
+def _read_until(r, limit, end):
+    chunks, n = [], 0
+    while n < limit:
+        if time.monotonic() > end:
+            raise FetchError("timed out reading the body")
+        b = r.read(min(64 * 1024, limit - n))
+        if not b:
+            break
+        chunks.append(b)
+        n += len(b)
+    return b"".join(chunks)
 
 
 def _header(headers, name):
@@ -372,17 +389,27 @@ def search_repos(topic, official_owner, token, get=http_get, sleep=time.sleep,
     return repos, partial
 
 
-def fetch_repo(r, get=http_get, sleep=time.sleep):
+def fetch_repo(r, get=http_get, sleep=time.sleep, stop_at=None, clock=time.monotonic):
     """("ok", entries) | ("gone", why) | ("unknown", why) for one repository.
 
     gone: known not listable (404, > 1 MiB, invalid JSON, nothing listable).
-    unknown: did not answer after FETCH_TRIES (transport, 5xx, rate limit).
+    unknown: did not answer after FETCH_TRIES (transport, 5xx, rate limit), or
+    the time budget (stop_at, on clock) ran out. No try or wait outlasts
+    stop_at: each try's timeout is cut to the time left, as magpie tagged.mjs
+    bounds each fetch with a timeout signal.
     """
     src = raw_market_url(r["owner"], r["name"], r["default_branch"])
     why = "no answer"
+
+    def left():
+        return FETCH_TIMEOUT if stop_at is None else stop_at - clock()
+
     for i in range(FETCH_TRIES):
+        if left() < MIN_TRY_SECS:
+            return "unknown", why + "; time budget spent"
         try:
-            status, headers, body = get(src, max_bytes=MAX_FEED_BYTES)
+            status, headers, body = get(src, max_bytes=MAX_FEED_BYTES,
+                                        timeout=min(FETCH_TIMEOUT, left()))
         except FetchError as e:
             why = "unreachable (%s)" % e
             continue
@@ -398,7 +425,10 @@ def fetch_repo(r, get=http_get, sleep=time.sleep):
             return "ok", feed
         why = "HTTP %s" % status
         if status in (403, 429) and i + 1 < FETCH_TRIES:
-            sleep(5 * (i + 1))     # as magpie tagged.mjs get()
+            wait = 5 * (i + 1)     # as magpie tagged.mjs get()
+            if left() - wait < MIN_TRY_SECS:
+                return "unknown", why + "; time budget spent"
+            sleep(wait)
     return "unknown", why
 
 
@@ -437,7 +467,7 @@ def build_catalog(topic, repos, now, previous=None, partial=None, get=http_get,
 
     def read_one(r):
         full = r["owner"] + "/" + r["name"]
-        state, got = fetch_repo(r, get=get, sleep=sleep)
+        state, got = fetch_repo(r, get=get, sleep=sleep, stop_at=stop_at, clock=clock)
         if state != "ok":
             return state, got
         lg = lambda m, f=full: log("%s: %s" % (f, m))   # noqa: E731
@@ -457,8 +487,10 @@ def build_catalog(topic, repos, now, previous=None, partial=None, get=http_get,
                         plugins.append(p)
                 idx = len(candidates)
                 break
+            # at most at_once reads in flight, so the deadline is checked
+            # every wave and no wave starts after it
             need = max_repos - len(plugins)
-            batch = candidates[idx:idx + max(need, at_once)]
+            batch = candidates[idx:idx + max(1, min(need, at_once))]
             idx += len(batch)
             results = list(pool.map(read_one, batch))
             for r, (state, got) in zip(batch, results):

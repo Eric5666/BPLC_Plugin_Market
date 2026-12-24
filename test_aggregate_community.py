@@ -35,11 +35,13 @@ class FakeGet:
     def __init__(self, routes):
         self.routes = routes
         self.calls = []
+        self.timeouts = []
         self.lock = threading.Lock()
 
-    def __call__(self, url, token=None, max_bytes=ag.MAX_FEED_BYTES, api=False):
+    def __call__(self, url, token=None, max_bytes=ag.MAX_FEED_BYTES, api=False, timeout=None):
         with self.lock:
             self.calls.append(url)
+            self.timeouts.append(timeout)
             r = self.routes.get(url)
             if isinstance(r, list):
                 r = r.pop(0) if len(r) > 1 else r[0]
@@ -306,10 +308,17 @@ class PartialTest(unittest.TestCase):
         repos = [repo("a", 9), repo("b", 8), repo("c", 7), repo("d", 6)]
         prev = ag.load_previous(prev_doc(prev_record("c", 1)), "bplc-plugin", "aron566")
         routes = {ag.raw_market_url(o, "r", "main"): ok(feed("x")) for o in "cd"}   # a, b: 404
-        ticks = iter([0, 5, 1000, 1000])        # start, first batch, then past the budget
-        get = FakeGet(routes)
+        t = {"now": 0}
+        inner = FakeGet(routes)
+
+        def get(url, **k):
+            r = inner(url, **k)
+            if len(inner.calls) >= 2:
+                t["now"] = 1000                  # a, b read; then past the budget
+            return r
+        get.calls = inner.calls
         cat, st = ag.build_catalog("bplc-plugin", repos, NOW, previous=prev, get=get,
-                                   max_repos=2, at_once=1, clock=lambda: next(ticks), deadline_secs=10,
+                                   max_repos=2, at_once=1, clock=lambda: t["now"], deadline_secs=10,
                                    **QUIET)
         self.assertEqual([p["repo"] for p in cat["plugins"]], ["c/r"])    # kept, d unknown
         self.assertEqual(cat["plugins"][0]["entries"][0]["versions"][0]["version"], "0.9.0")
@@ -317,6 +326,41 @@ class PartialTest(unittest.TestCase):
         cat, _ = ag.build_catalog("bplc-plugin", repos, NOW, previous=prev, get=FakeGet(routes),
                                   clock=lambda: 0, deadline_secs=0, **QUIET)
         self.assertEqual([p["repo"] for p in cat["plugins"]], ["c/r"])     # nothing read: kept
+
+    def test_deadline_is_hard_with_default_batching(self):
+        # every repository hangs until its timeout (or rate-limits): with the
+        # default 8 at once, 50 wanted and 200 candidates, reading must still
+        # end by the deadline (plus one short try), and no try may ask for
+        # more time than is left
+        import time as _t
+        old = (ag.FETCH_TIMEOUT, ag.MIN_TRY_SECS)
+        ag.FETCH_TIMEOUT, ag.MIN_TRY_SECS = 0.2, 0.01
+        try:
+            repos = [repo("h%03d" % i, 1000 - i) for i in range(200)]
+            prev = ag.load_previous(prev_doc(prev_record("h000", 1)), "bplc-plugin", "aron566")
+            for hang in ("hang", "429"):
+                timeouts = []
+                lock = threading.Lock()
+
+                def get(url, max_bytes=None, timeout=None, hang=hang, **k):
+                    with lock:
+                        timeouts.append(timeout)
+                    if hang == "429":
+                        return 429, {}, b"slow down"
+                    _t.sleep(timeout)
+                    raise ag.FetchError("timed out")
+
+                start = _t.monotonic()
+                cat, st = ag.build_catalog("bplc-plugin", repos, NOW, previous=prev, get=get,
+                                           deadline_secs=0.5,
+                                           **dict(QUIET, sleep=lambda s: _t.sleep(s / 50)))
+                took = _t.monotonic() - start
+                self.assertLess(took, 0.5 + 0.2 + 0.15, hang)     # deadline + one try + slack
+                self.assertTrue(all(x is not None and 0 < x <= 0.2 for x in timeouts), hang)
+                self.assertEqual([p["repo"] for p in cat["plugins"]], ["h000/r"], hang)
+                self.assertEqual(st["read"], 0)
+        finally:
+            ag.FETCH_TIMEOUT, ag.MIN_TRY_SECS = old
 
 
 class ScanTest(unittest.TestCase):
