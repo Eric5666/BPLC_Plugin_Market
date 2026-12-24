@@ -60,6 +60,14 @@ BPLC_Plugin_Market/
 ### 离线安装
 主程序 → 插件管理 → 从文件安装 → 选择 .zip 包
 
+## 社区插件聚合（community.json）
+
+`.github/workflows/community-aggregate.yml` 每 30 分钟运行 `aggregate_community.py`：搜索 GitHub topic `bplc-plugin`（`archived:false fork:false`，跳过官方 owner），读取各仓库根目录 `market.json`（只解析 JSON，不执行任何代码），按与客户端相同的规则过滤（安全插件名、64 位 sha256、https 包地址），写入 `dist` 分支的 `community.json`（单个 orphan commit，强推覆盖；内容无变化且上次生成不足 24 h 不推送）。
+
+客户端先读 `https://raw.githubusercontent.com/aron566/BPLC_Plugin_Market/dist/community.json`，目录缺失、`version`≠1、超过 48 h 或校验后为空时才回落到实时 GitHub 搜索。社区来源一律不走镜像。
+
+首次启用：*Settings → Actions → General → Workflow permissions* 选 *Read and write*，然后在 *Actions → community-aggregate* 手动 *Run workflow* 一次。离线自测：`python3 test_aggregate_community.py`。
+
 ## 安全
 
 - 所有官方插件经代码审核
